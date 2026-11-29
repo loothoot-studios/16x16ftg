@@ -1,0 +1,269 @@
+<!DOCTYPE html>
+<html lang="es">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Horneador 360° - Hunting Horizon</title>
+    <style>
+        body {
+            font-family: 'Segoe UI', Tahoma, Geneva, Verdana, sans-serif;
+            background: #11141a;
+            color: #e2e8f0;
+            margin: 0;
+            padding: 20px;
+            display: flex;
+            flex-direction: column;
+            align-items: center;
+        }
+        h1 { margin: 10px 0; color: #3b82f6; font-size: 24px; text-align: center; }
+        p { color: #94a3b8; font-size: 14px; text-align: center; max-width: 500px; margin-bottom: 20px; }
+        .control-panel {
+            background: #1e293b;
+            padding: 15px;
+            border-radius: 12px;
+            box-shadow: 0 4px 15px rgba(0,0,0,0.5);
+            display: flex;
+            flex-direction: column;
+            gap: 12px;
+            width: 100%;
+            max-width: 500px;
+            box-sizing: border-box;
+        }
+        input[type="file"] { display: none; }
+        .btn {
+            background: #2563eb;
+            color: #ffffff;
+            border: none;
+            padding: 12px 20px;
+            border-radius: 8px;
+            font-weight: bold;
+            cursor: pointer;
+            text-align: center;
+            transition: 0.2s ease;
+        }
+        .btn:hover { background: #1d4ed8; }
+        .btn-green { background: #059669; }
+        .btn-green:hover { background: #047857; }
+        .btn-outline { background: transparent; border: 2px solid #334155; color: #cbd5e1; }
+        .btn-outline:hover { background: #1e293b; }
+        
+        #previews {
+            display: grid;
+            grid-template-columns: repeat(auto-fit, minmax(220px, 1fr));
+            gap: 20px;
+            width: 100%;
+            max-width: 1000px;
+            margin-top: 25px;
+        }
+        .preview-box {
+            background: #1e293b;
+            border-radius: 12px;
+            padding: 12px;
+            display: flex;
+            flex-direction: column;
+            align-items: center;
+            box-shadow: 0 4px 10px rgba(0,0,0,0.3);
+        }
+        .preview-box h3 { margin: 0 0 10px 0; font-size: 16px; color: #94a3b8; }
+        canvas {
+            border: 2px dashed #475569;
+            border-radius: 6px;
+            max-width: 100%;
+            height: auto;
+            background: #0f172a;
+        }
+        #status {
+            font-size: 14px;
+            font-weight: bold;
+            color: #fbbf24;
+            text-align: center;
+            min-height: 20px;
+        }
+        /* Canvas de ThreeJS invisible */
+        #renderCanvas { display: none; }
+    </style>
+    <!-- Cargamos Three.js y el GLTFLoader desde CDN seguro -->
+    <script src="https://cdnjs.cloudflare.com/ajax/libs/three.js/r128/three.min.js"></script>
+    <script src="https://cdn.jsdelivr.net/gh/mrdoob/three.js@r128/examples/js/loaders/GLTFLoader.js"></script>
+</head>
+<body>
+
+    <h1>🔥 Horneador 360° 🔥</h1>
+    <p>Subí tu archivo .glb y convertilo en mapas de color y normales listos en 4x4 (16 ángulos).</p>
+
+    <div class="control-panel">
+        <label for="glbInput" class="btn">📂 Seleccionar archivo .GLB</label>
+        <input type="file" id="glbInput" accept=".glb">
+        <div id="status">Esperando modelo...</div>
+        <button id="bakeBtn" class="btn btn-green" style="display: none;">📷 Generar Atlas (Bake 360°)</button>
+        <button id="dlColor" class="btn btn-outline" style="display: none;">💾 Descargar Atlas COLOR (.png)</button>
+        <button id="dlNormal" class="btn btn-outline" style="display: none;">💾 Descargar Atlas NORMALES (.png)</button>
+    </div>
+
+    <div id="previews">
+        <div class="preview-box">
+            <h3>🎨 Atlas de Color</h3>
+            <canvas id="colorCanvas" width="1024" height="1024"></canvas>
+        </div>
+        <div class="preview-box">
+            <h3>🌀 Atlas de Normales</h3>
+            <canvas id="normalCanvas" width="1024" height="1024"></canvas>
+        </div>
+    </div>
+
+    <!-- Canvas oculto para el renderizado -->
+    <canvas id="renderCanvas" width="256" height="256"></canvas>
+
+    <script>
+        const glbInput = document.getElementById('glbInput');
+        const bakeBtn = document.getElementById('bakeBtn');
+        const dlColor = document.getElementById('dlColor');
+        const dlNormal = document.getElementById('dlNormal');
+        const statusText = document.getElementById('status');
+        
+        const colorCanvas = document.getElementById('colorCanvas');
+        const normalCanvas = document.getElementById('normalCanvas');
+        const renderCanvas = document.getElementById('renderCanvas');
+        
+        let loadedModel = null;
+        let originalMaterials = new Map(); // Guardamos para alternar con normales
+        
+        // 1. Inicializar ThreeJS en el canvas invisible
+        const renderer = new THREE.WebGLRenderer({ canvas: renderCanvas, antialias: true, alpha: true, preserveDrawingBuffer: true });
+        const scene = new THREE.Scene();
+        const camera = new THREE.OrthographicCamera(-1, 1, 1, -1, 0.01, 100);
+        
+        // Luces para el modo Color
+        const ambientLight = new THREE.AmbientLight(0xffffff, 0.85);
+        const dirLight = new THREE.DirectionalLight(0xffffff, 0.5);
+        dirLight.position.set(2, 5, 3);
+        scene.add(ambientLight);
+        scene.add(dirLight);
+
+        // 2. Control de lectura de archivo
+        glbInput.addEventListener('change', (e) => {
+            const file = e.target.files[0];
+            if (!file) return;
+
+            statusText.innerText = "Cargando archivo...";
+            const reader = new FileReader();
+            reader.onload = function (event) {
+                const loader = new THREE.GLTFLoader();
+                loader.parse(event.target.result, '', function (gltf) {
+                    if (loadedModel) scene.remove(loadedModel);
+                    
+                    loadedModel = gltf.scene;
+                    scene.add(loadedModel);
+                    
+                    // Asegurar escala y centrado para que quepa en la captura ortográfica
+                    const box = new THREE.Box3().setFromObject(loadedModel);
+                    const size = box.getSize(new THREE.Vector3());
+                    const center = box.getCenter(new THREE.Vector3());
+                    
+                    // Mover al origen (0, Y en base para que no flote)
+                    loadedModel.position.sub(center);
+                    loadedModel.position.y += size.y / 2; // Ajustamos la base
+                    
+                    // Escalar proporcional para que quede dentro del viewport
+                    const maxDim = Math.max(size.x, size.y, size.z);
+                    const scale = 1.6 / maxDim; // 1.6 deja un margen de seguridad
+                    loadedModel.scale.set(scale, scale, scale);
+                    
+                    // Guardamos materiales para poder revertir al aplicar normales
+                    originalMaterials.clear();
+                    loadedModel.traverse(child => {
+                        if (child.isMesh) {
+                            originalMaterials.set(child, child.material);
+                        }
+                    });
+                    
+                    // Ajustar cámara
+                    camera.position.set(0, 0.8, 4); // Mirando al centro
+                    camera.lookAt(0, 0.8, 0);
+                    
+                    statusText.innerText = "¡Modelo cargado con éxito! Listo para hornear.";
+                    bakeBtn.style.display = 'block';
+                    dlColor.style.display = 'none';
+                    dlNormal.style.display = 'none';
+                }, function (error) {
+                    statusText.innerText = "Error cargando .glb: " + error.message;
+                });
+            };
+            reader.readAsArrayBuffer(file);
+        });
+
+        // 3. Proceso de Baking (16 ángulos, 4x4)
+        bakeBtn.addEventListener('click', async () => {
+            if (!loadedModel) return;
+            statusText.innerText = "Generando mapas... por favor esperá.";
+            
+            // Alternar al modo captura de Color (materiales normales + iluminación)
+            loadedModel.traverse(child => {
+                if (child.isMesh) child.material = originalMaterials.get(child);
+            });
+            ambientLight.intensity = 0.85;
+            dirLight.intensity = 0.5;
+            scene.background = null;
+            
+            // Horneado de COLOR
+            await renderGrid(colorCanvas);
+            
+            // Alternar al modo captura de NORMALS (sobreescribir con shader de normales e ignorar luz)
+            const normalMat = new THREE.MeshNormalMaterial({ side: THREE.DoubleSide });
+            loadedModel.traverse(child => {
+                if (child.isMesh) child.material = normalMat;
+            });
+            ambientLight.intensity = 0;
+            dirLight.intensity = 0;
+            
+            // Horneado de NORMALES
+            await renderGrid(normalCanvas);
+            
+            statusText.innerText = "¡Listo! Descargá tus atlas acá abajo.";
+            dlColor.style.display = 'block';
+            dlNormal.style.display = 'block';
+        });
+
+        // Función para renderizar el modelo girando 16 veces en la grilla 4x4
+        async function renderGrid(targetCanvas) {
+            const ctx = targetCanvas.getContext('2d');
+            ctx.clearRect(0, 0, 1024, 1024);
+            
+            const cellSize = 256;
+            
+            for (let i = 0; i < 16; i++) {
+                const row = Math.floor(i / 4);
+                const col = i % 4;
+                
+                // Calcular ángulo horizontal (cada 22.5 grados en un círculo completo de 360)
+                const angle = (i / 16) * Math.PI * 2;
+                loadedModel.rotation.y = angle;
+                
+                // Renderizar frame
+                renderer.render(scene, camera);
+                
+                // Esperamos un instante antes de copiar al canvas
+                await new Promise(resolve => requestAnimationFrame(resolve));
+                
+                // Dibujar el frame en su celda del Canvas
+                ctx.drawImage(renderCanvas, col * cellSize, row * cellSize, cellSize, cellSize);
+            }
+        }
+
+        // 4. Guardar archivo
+        dlColor.addEventListener('click', () => {
+            const link = document.createElement('a');
+            link.download = 'atlas_color.png';
+            link.href = colorCanvas.toDataURL('image/png');
+            link.click();
+        });
+
+        dlNormal.addEventListener('click', () => {
+            const link = document.createElement('a');
+            link.download = 'atlas_normal.png';
+            link.href = normalCanvas.toDataURL('image/png');
+            link.click();
+        });
+    </script>
+</body>
+</html>
